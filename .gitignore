@@ -1,0 +1,8 @@
+__pycache__/
+cerebellum-data/
+*.egg-info/
+.vscode/
+temp*
+slurm-*
+.DS_store
+
