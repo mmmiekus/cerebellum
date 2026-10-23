@@ -5,4 +5,4 @@ cerebellum-data/
 temp*
 slurm-*
 .DS_store
-
+*.xls
