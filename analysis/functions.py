@@ -13,20 +13,28 @@ import numpy as np
 from scipy.stats import pearsonr, spearmanr
 import matplotlib.pyplot as plt
 import pandas as pd
+from scipy import stats
 
+def tree(filename):
+    def print_hdf5_obj(obj, lvl=1):
+        # print(lvl*"  " + "Object: ", obj.name, type(obj))
+        if isinstance(obj, h5py.Dataset):
+            print('\033[94m' + lvl*"-"+">" + " Dataset:", f'"{obj.name.split('/')[-1]}"  ', obj.dtype, " ", obj.shape)
+            # print(lvl*" ", obj.dtype, "of shape", obj.shape)#, "" if len(obj.shape) != 1 else obj[()][:min(5, obj.shape[0])])
+        elif isinstance(obj, h5py._hl.group.Group):
+            color = '\033[92m' if lvl == 1 else '\033[93m'
+            print(color + lvl*str(lvl)+"v" + " Group:", f'"{obj.name.split('/')[-1]}"')
+            for k in obj.keys():
+                # print(lvl*"  " + f"{k}: {obj[k]}, Type: {type(obj[k])}")
+                print_hdf5_obj(obj[k], lvl=lvl+1)
+        else:
+            raise TypeError("Unknown object type: {}".format(type(obj)))
 
-def print_hdf5_obj(obj, lvl=1):
-    # print(lvl*"  " + "Object: ", obj.name, type(obj))
-    if isinstance(obj, h5py.Dataset):
-        print('\033[94m' + lvl*"-"+">" + " Dataset:", f'"{obj.name.split('/')[-1]}"  ', obj.dtype, " ", obj.shape)
-        # print(lvl*" ", obj.dtype, "of shape", obj.shape)#, "" if len(obj.shape) != 1 else obj[()][:min(5, obj.shape[0])])
-    elif isinstance(obj, h5py._hl.group.Group):
-        print('\033[93m' + lvl*str(lvl)+"v" + " Group:", f'"{obj.name.split('/')[-1]}"')
-        for k in obj.keys():
-            # print(lvl*"  " + f"{k}: {obj[k]}, Type: {type(obj[k])}")
-            print_hdf5_obj(obj[k], lvl=lvl+1)
-    else:
-        raise TypeError("Unknown object type: {}".format(type(obj)))
+    with h5py.File(filename, "r") as f:
+        # print_hdf5_obj(f)
+        for k in f.keys():
+            print_hdf5_obj(f[k])
+            print('\033[94m' + "Attributes:", f[k].attrs.keys())
 
 
 def filter_by_planes(points, planes, verbose=False):
@@ -58,6 +66,99 @@ def filter_by_planes(points, planes, verbose=False):
     return points[mask]
 
 
+def get_points_from_file(filename, points_dataset, vertices_dataset, planes=None):
+    """Get 3D points from the .ims file and filter them based on given planes
+
+    Args:
+        filename (str)
+        points_dataset (str): The h5 location of the points dataset
+        vertices_dataset (str): The h5 location of the graph vertices (point positions)
+        planes (plane-tuple, optional): planes for the filter_by_planes function.
+
+    Returns:
+        (N x 3) array of 3D point coordinates
+    """
+    with h5py.File(filename, "r") as f:
+        # 1. Access the Point dataset and Graph Vertices
+        # (adjust path to Step4 if working inside a specific workflow step)
+        points = f[points_dataset][:]
+        vertices = f[vertices_dataset][:]  # shape: (299612, 5)
+        
+        # 2. Extract IndexVertex values for the points
+        index_vertices = points["IndexVertex"]
+        
+        # 3. Get 3D coordinates (X, Y, Z are columns 0, 1, 2)
+        point_coords = vertices[index_vertices, :3]
+        
+        if planes is not None:
+            # 4. Filter the points based on the planes
+            point_coords = filter_by_planes(point_coords, planes)
+    return point_coords
+
+
+def get_nn_distances(points):
+    # 1. Compute Nearest Neighbor Distances using a KDTree
+    k_tree = KDTree(points)  # Technically I used to compute the tree from all points, now I compute them only from a subset
+    
+    # k=2 because the nearest neighbor to a point is itself (distance = 0); we want the 2nd nearest
+    distances, _ = k_tree.query(points, k=2)
+    nn_distances = distances[:, 1]
+    return nn_distances
+
+
+def base_shaft_branch_points_analysis(filename, points_dataset, vertices_dataset,
+                                      roi_planes, base_plane, shaft_plane,
+                                      plot_xlim, plot_ylim):
+    
+    all_points = get_points_from_file(filename, points_dataset, vertices_dataset)
+    filtered_points = filter_by_planes(all_points, planes=roi_planes)
+    shaft_points = filter_by_planes(filtered_points, shaft_plane)
+    base_points = filter_by_planes(filtered_points, base_plane)
+    # print("Found", len(filtered_points), " matching of", len(branch_coords), "points")
+
+    nn_distances_shaft = get_nn_distances(shaft_points)
+    nn_distances_base = get_nn_distances(base_points)
+
+    # 5. Evaluate distribution metrics
+    mean_dist_shaft = np.mean(nn_distances_shaft)
+    std_dist_shaft = np.std(nn_distances_shaft)
+    cv_shaft = std_dist_shaft / mean_dist_shaft  # Coefficient of Variation
+    mean_dist_base = np.mean(nn_distances_base)
+    std_dist_base = np.std(nn_distances_base)
+    cv_base = std_dist_base / mean_dist_base  # Coefficient of Variation
+
+    print(f"Total branch points Shaft: {len(shaft_points)}")
+    print(f"Total branch points Base: {len(base_points)}")
+    print(f"Mean Nearest Neighbor Distance Shaft: {mean_dist_shaft:.2f} µm")
+    print(f"Mean Nearest Neighbor Distance Base: {mean_dist_base:.2f} µm")
+    print(f"Standard Deviation Shaft: {std_dist_shaft:.2f} µm")
+    print(f"Standard Deviation Base: {std_dist_base:.2f} µm")
+    print(f"Coefficient of Variation (CV) Shaft: {cv_shaft:.2f}")
+    print(f"Coefficient of Variation (CV) Base: {cv_base:.2f}")
+
+    # Interpretation guide:
+    # - CV close to 0 (< 0.5) suggests a regular/even grid-like spacing.
+    # - CV around 1.0 suggests a random (Poisson) spatial distribution.
+    # - CV significantly > 1.0 suggests clustering.
+    
+    # 6. Run Statistical Tests to compare the two groups
+    # Mann-Whitney U test (non-parametric test for difference in distributions/medians)
+    mwu_stat, mwu_pvalue = stats.mannwhitneyu(nn_distances_shaft, nn_distances_base, alternative='two-sided')
+
+    # Kolmogorov-Smirnov test (tests if the two full distance distributions differ)
+    ks_stat, ks_pvalue = stats.ks_2samp(nn_distances_shaft, nn_distances_base)
+
+    print("\n--- Statistical Comparison of Nearest Neighbor Distances ---")
+    print(f"Mann-Whitney U test: statistic = {mwu_stat:.2f}, p-value = {mwu_pvalue:.4e}")
+    print(f"Kolmogorov-Smirnov test: statistic = {ks_stat:.4f}, p-value = {ks_pvalue:.4e}")
+    
+    plt.scatter(all_points[:,0], all_points[:,1], c='grey')
+    # plt.scatter(filtered_points[:,0], filtered_points[:,1], c=filtered_points[:,2])
+    plt.scatter(shaft_points[:,0], shaft_points[:,1], c='limegreen')
+    plt.scatter(base_points[:,0], base_points[:,1], c='orange')
+    plt.xlim(plot_xlim)
+    plt.ylim(plot_ylim)
+    
 
 def unwind_ribbon_xy(filtered_pcs, k=15, num_segments=10):
     """
