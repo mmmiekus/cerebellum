@@ -1,0 +1,447 @@
+import h5py
+import matplotlib.pyplot as plt
+import h5py
+import numpy as np
+from scipy.spatial import KDTree
+from sklearn.neighbors import kneighbors_graph
+from scipy.sparse.csgraph import shortest_path
+from scipy.spatial import ConvexHull
+from scipy.stats import chisquare
+from scipy.stats import kruskal
+from matplotlib.path import Path
+import numpy as np
+from scipy.stats import pearsonr, spearmanr
+import matplotlib.pyplot as plt
+import pandas as pd
+
+
+def print_hdf5_obj(obj, lvl=1):
+    # print(lvl*"  " + "Object: ", obj.name, type(obj))
+    if isinstance(obj, h5py.Dataset):
+        print('\033[94m' + lvl*"-"+">" + " Dataset:", f'"{obj.name.split('/')[-1]}"  ', obj.dtype, " ", obj.shape)
+        # print(lvl*" ", obj.dtype, "of shape", obj.shape)#, "" if len(obj.shape) != 1 else obj[()][:min(5, obj.shape[0])])
+    elif isinstance(obj, h5py._hl.group.Group):
+        print('\033[93m' + lvl*str(lvl)+"v" + " Group:", f'"{obj.name.split('/')[-1]}"')
+        for k in obj.keys():
+            # print(lvl*"  " + f"{k}: {obj[k]}, Type: {type(obj[k])}")
+            print_hdf5_obj(obj[k], lvl=lvl+1)
+    else:
+        raise TypeError("Unknown object type: {}".format(type(obj)))
+
+
+def filter_by_planes(points, planes, verbose=False):
+    """
+    Filters points based on 2D line inequalities.
+    
+    Parameters:
+    - points: numpy array of shape (N, 3) or (N, 2) [uses X and Y]
+    - planes: list of 3 tuples in the format: [((x1, y1), (x2, y2), op), ...]
+              where op is '>' or '<'
+    """
+    x, y = points[:, 0], points[:, 1]
+    mask = np.ones(len(points), dtype=bool)
+    
+    for (x1, y1), (x2, y2), op in planes:
+        # Cross-product form of the line equation passing through (x1,y1) and (x2,y2)
+        val = (y2 - y1) * (x - x1) - (x2 - x1) * (y - y1)
+        
+        if op == '>':
+            mask &= (val > 0)
+        elif op == '<':
+            mask &= (val < 0)
+        elif op == '>=':
+            mask &= (val >= 0)
+        elif op == '<=':
+            mask &= (val <= 0)
+    if verbose:
+        print("Selected", len(points[mask]), "out of", len(points), "points.")
+    return points[mask]
+
+
+
+def unwind_ribbon_xy(filtered_pcs, k=15, num_segments=10):
+    """
+    Projects points to XY and unwinds the curved ribbon into a 1D coordinate.
+    
+    Parameters:
+    - filtered_pcs: numpy array of shape (N, 3) containing X, Y, Z.
+    - k: number of neighbors for the 2D graph.
+    - num_segments: number of discrete segments along the unwound line.
+    """
+    # 1. Drop Z and work purely in the XY plane
+    xy_points = filtered_pcs[:, :2]
+    N = xy_points.shape[0]
+    
+    # 2. Build k-NN graph in 2D space
+    print("Building 2D k-NN graph on XY plane...")
+    graph = kneighbors_graph(xy_points, n_neighbors=k, mode='distance', include_self=False)
+    
+    # 3. Automatically find the two extreme tips of the ribbon
+    print("Finding ribbon endpoints...")
+    dist_from_start = shortest_path(graph, indices=0, directed=False, return_predecessors=False)
+    end1 = np.argmax(dist_from_start)
+    
+    dist_from_end1 = shortest_path(graph, indices=end1, directed=False, return_predecessors=False)
+    end2 = np.argmax(dist_from_end1)
+    
+    # 4. Compute geodesic distance (arc-length) from end1 along the 2D curve
+    print("Computing 1D unwound coordinates...")
+    coordinate_1d = shortest_path(graph, indices=end1, directed=False, return_predecessors=False)
+    
+    # Handle any disconnected points
+    valid_mask = np.isfinite(coordinate_1d)
+    if disconnected := len(valid_mask)-np.sum(valid_mask):
+        print(f"WARNING: There are {disconnected} disconnected points!")
+    # 5. Segment the 1D coordinate
+    max_pos = np.max(coordinate_1d[valid_mask])
+    bin_edges = np.linspace(0, max_pos, num_segments + 1)
+    segment_ids = np.digitize(coordinate_1d, bin_edges) - 1
+    segment_ids[~valid_mask] = -1
+    
+    return xy_points, coordinate_1d, segment_ids
+
+
+def compute_segment_densities(xy_points, coordinate_1d, segment_ids, num_segments):
+    """
+    Computes count, area, and density metrics for each ribbon segment.
+    """
+    max_coord = np.max(coordinate_1d[segment_ids != -1])
+    segment_length = max_coord / num_segments  # Uniform length of each segment along 1D
+    
+    stats = []
+    
+    for i in range(1,num_segments+1):
+        # Extract points belonging to segment i
+        mask = (segment_ids == i)
+        pts_in_seg = xy_points[mask]
+        count = np.sum(mask)
+        
+        # Calculate 2D surface area using ConvexHull (if enough points exist)
+        if count >= 3:
+            try:
+                hull = ConvexHull(pts_in_seg)
+                area = hull.volume  # In 2D scipy ConvexHull, 'volume' represents the 2D area
+            except Exception:
+                area = 0.0
+        else:
+            area = 0.0
+            
+        # Compute densities
+        linear_density = count / segment_length if segment_length > 0 else 0
+        surface_density = count / area if area > 0 else 0
+        
+        stats.append({
+            'segment': i,
+            'count': count,
+            'length': segment_length,
+            'area': area,
+            'linear_density': linear_density,
+            'surface_density': surface_density
+        })
+        
+    return stats
+
+
+def plot_segment_convex_hulls(xy_points, segment_ids, num_segments):
+    """
+    Plots the XY points of each ribbon segment and outlines them with their Convex Hulls.
+    """
+    plt.figure(figsize=(10, 8))
+    
+    # Use a discrete colormap to distinguish segments clearly
+    cmap = plt.get_cmap('rainbow', num_segments)
+    
+    for i in range(1,num_segments+1):
+        mask = (segment_ids == i)
+        pts_in_seg = xy_points[mask]
+        
+        # Skip if there are too few points to form a polygon
+        if len(pts_in_seg) < 3:
+            if len(pts_in_seg) > 0:
+                plt.scatter(pts_in_seg[:, 0], pts_in_seg[:, 1], color=cmap(i), s=10, alpha=0.4)
+            continue
+            
+        # 1. Plot the points for this segment
+        plt.scatter(pts_in_seg[:, 0], pts_in_seg[:, 1], color=cmap(i), s=10, alpha=0.6, label=f'Segment {i}')
+        
+        # 2. Compute and plot the Convex Hull boundaries
+        try:
+            hull = ConvexHull(pts_in_seg)
+            for simplex in hull.simplices:
+                plt.plot(
+                    pts_in_seg[simplex, 0], 
+                    pts_in_seg[simplex, 1], 
+                    color=cmap(i), 
+                    linewidth=2, 
+                    linestyle='-'
+                )
+        except Exception as e:
+            print(f"Skipping segment {i} hull due to error: {e}")
+
+    plt.title("Ribbon Segments and Their Convex Hulls on XY Plane", fontsize=14)
+    plt.xlabel("X Coordinate", fontsize=12)
+    plt.ylabel("Y Coordinate", fontsize=12)
+    plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left', frameon=True)
+    plt.grid(True, linestyle='--', alpha=0.5)
+    plt.tight_layout()
+    plt.show()
+    
+
+def test_density_chisquare(stats):
+    """
+    Performs a Chi-Square goodness-of-fit test comparing observed cell counts 
+    against expected counts proportional to segment area.
+    """
+    observed_counts = np.array([s['count'] for s in stats])
+    areas = np.array([s['area'] for s in stats])
+    
+    # Handle any segments with zero area/count to avoid division errors
+    valid = areas > 0
+    obs = observed_counts[valid]
+    seg_areas = areas[valid]
+    
+    # Calculate expected counts proportional to area
+    total_cells = np.sum(obs)
+    expected_counts = total_cells * (seg_areas / np.sum(seg_areas))
+    
+    # Run Chi-Square test
+    chi2_stat, p_value = chisquare(f_obs=obs, f_exp=expected_counts)
+    
+    print(f"Chi2 Statistic: {chi2_stat:.4f}")
+    print(f"P-value: {p_value:.4e}")
+    
+    if p_value < 0.05:
+        print("Conclusion: Cell densities differ significantly across segments (p < 0.05).")
+    else:
+        print("Conclusion: No significant difference in cell densities across segments.")
+        
+    return chi2_stat, p_value
+
+
+def test_density_kruskal(xy_points, coordinate_1d, segment_ids, num_segments, sub_bins_per_segment=5):
+    """
+    Sub-divides each segment into smaller windows, calculates local densities, 
+    and runs a Kruskal-Wallis test across segments.
+    """
+    max_coord = np.max(coordinate_1d[segment_ids != -1])
+    segment_length = max_coord / num_segments
+    
+    segment_density_distributions = []
+    
+    for i in range(1, num_segments+1):
+        seg_mask = (segment_ids == i)
+        seg_coords = coordinate_1d[seg_mask]
+        seg_pts = xy_points[seg_mask]
+        
+        if len(seg_coords) == 0:
+            continue
+            
+        # Break this segment down into smaller sub-bins
+        sub_bin_size = segment_length / sub_bins_per_segment
+        seg_start = i * segment_length
+        
+        local_densities = []
+        for b in range(sub_bins_per_segment):
+            b_start = seg_start + b * sub_bin_size
+            b_end = b_start + sub_bin_size
+            
+            # Count points in this micro-bin
+            in_bin = (seg_coords >= b_start) & (seg_coords < b_end)
+            count = np.sum(in_bin)
+            
+            # Local density (count per sub-bin area/length)
+            local_densities.append(count) # or count / sub_bin_area
+            
+        segment_density_distributions.append(local_densities)
+        
+    # Run Kruskal-Wallis test across the segments
+    stat, p_value = kruskal(*segment_density_distributions)
+    
+    print(f"Kruskal-Wallis H-statistic: {stat:.4f}")
+    print(f"P-value: {p_value:.4e}")
+    
+    if p_value < 0.05:
+        print("Conclusion: Significant variation in local densities between segments (p < 0.05).")
+    else:
+        print("Conclusion: No statistically significant difference found across segments.")
+        
+    return stat, p_value
+
+
+def count_branching_pts_in_hulls(xy_points, segment_ids, num_segments, vessel_branching_pts):
+    """
+    Computes the number and density of vessel branching points inside 
+    the convex hull of each ribbon segment.
+    
+    Parameters:
+    - xy_points: (N, 2) array of cell XY coordinates.
+    - segment_ids: (N,) array of segment indices for each cell.
+    - num_segments: int, total number of segments.
+    - vessel_branching_pts: (M, 2) or (M, 3) array of vessel branching point coordinates.
+    
+    Returns:
+    - hull_vessel_stats: List of dicts containing segment stats, vessel counts, and vessel densities.
+    """
+    # Ensure branching points are in 2D (XY plane)
+    vessels_xy = vessel_branching_pts[:, :2]
+    
+    hull_vessel_stats = []
+    
+    for i in range(1,num_segments+1):
+        mask = (segment_ids == i)
+        pts_in_seg = xy_points[mask]
+        
+        # Need at least 3 points to form a 2D convex hull
+        if len(pts_in_seg) < 3:
+            hull_vessel_stats.append({
+                'segment': i,
+                'vessel_count': 0,
+                'area': 0.0,
+                'vessel_density': 0.0
+            })
+            continue
+            
+        try:
+            hull = ConvexHull(pts_in_seg)
+            hull_vertices = pts_in_seg[hull.vertices]
+            area = hull.volume  # 2D area of the hull
+            
+            # Create a Matplotlib Path polygon representing the hull boundary
+            hull_path = Path(hull_vertices)
+            
+            # Check which vessel branching points are inside the hull boundary
+            is_inside = hull_path.contains_points(vessels_xy)
+            vessel_count = np.sum(is_inside)
+            
+            # Calculate vessel density (vessel branching points per unit area)
+            vessel_density = vessel_count / area if area > 0 else 0.0
+            
+            hull_vessel_stats.append({
+                'segment': i,
+                'vessel_count': vessel_count,
+                'area': area,
+                'vessel_density': vessel_density,
+                'inside_mask': is_inside  # Boolean mask for plotting/filtering
+            })
+            
+        except Exception as e:
+            print(f"Error computing hull for segment {i}: {e}")
+            hull_vessel_stats.append({
+                'segment': i,
+                'vessel_count': 0,
+                'area': 0.0,
+                'vessel_density': 0.0
+            })
+            
+    return hull_vessel_stats
+
+
+def analyze_density_correlation(stats, vessel_stats):
+    """
+    Extracts cell and vessel densities from segment statistics and computes 
+    Pearson and Spearman correlations.
+    
+    Parameters:
+    - stats: List of dicts from your cell density step (must contain 'surface_density').
+    - vessel_stats: List of dicts from your vessel counting step (must contain 'vessel_density').
+    """
+    # Extract densities, aligning by segment index
+    segments = []
+    cell_dens = []
+    vessel_dens = []
+    
+    # Create a quick lookup for vessel stats
+    vessel_dict = {v['segment']: v['vessel_density'] for v in vessel_stats}
+    
+    for s in stats:
+        seg_id = s['segment']
+        if seg_id in vessel_dict and s['area'] > 0:
+            segments.append(seg_id)
+            cell_dens.append(s['linear_density'])
+            vessel_dens.append(vessel_dict[seg_id])
+            
+    cell_dens = np.array(cell_dens)
+    vessel_dens = np.array(vessel_dens)
+    
+    # 1. Compute Pearson Correlation (linear)
+    pearson_r, pearson_p = pearsonr(cell_dens, branch_point_linear_densities)
+    
+    # 2. Compute Spearman Correlation (rank-based / monotonic)
+    spearman_rho, spearman_p = spearmanr(cell_dens, branch_point_linear_densities)
+    
+    print(f"--- Correlation Results ---")
+    print(f"Pearson r:  {pearson_r:.4f} (p-value: {pearson_p:.4f})")
+    print(f"Spearman ρ: {spearman_rho:.4f} (p-value: {spearman_p:.4f})")
+    
+    # 3. Plotting the correlation
+    plt.figure(figsize=(7, 6))
+    plt.scatter(cell_dens, vessel_dens, color='purple', s=60, edgecolors='k', alpha=0.8, label='Segments')
+    
+    # Add a linear trendline (Best fit line)
+    m, b = np.polyfit(cell_dens, vessel_dens, 1)
+    plt.plot(cell_dens, m * cell_dens + b, color='blue', linestyle='--', label=f'Trendline (r = {pearson_r:.2f})')
+    
+    plt.title("Purkinje Cell Density vs. Vessel Branching Density", fontsize=13)
+    plt.xlabel("Purkinje Cell Surface Density (Cells / Area)", fontsize=11)
+    plt.ylabel("Vessel Branching Density (Branches / Area)", fontsize=11)
+    plt.grid(True, linestyle='--', alpha=0.5)
+    plt.legend(frameon=True)
+    plt.tight_layout()
+    plt.show()
+    
+    return pearson_r, pearson_p, spearman_rho, spearman_p
+
+
+def aggregate_imaris_vessel_volumes(csv_path, ims_path, xy_points, coordinate_1d, segment_ids, num_segments):
+    """
+    Loads Imaris segment volumes, maps them to 3D midpoints using the .ims file,
+    and aggregates total vessel volume per ribbon segment.
+    """
+    # 1. Load the Imaris segment volume CSV
+    # (Skip the first metadata line if present, or read with header=1)
+    df_vol = pd.read_csv(csv_path, skiprows=1, sep=';')
+    # Clean up column names / data types
+    df_vol['Segment Volume'] = df_vol['Segment Volume'].astype(str).str.replace(',', '.').astype(float)
+    
+    # 2. Extract vessel segment positions from the .ims file
+    with h5py.File(ims_path, 'r') as f:
+        vertices = f['Scene8/Content/Filaments0/Vertex'][:] # Contains PositionX, PositionY, PositionZ, Radius
+        dendrite_segments = f['Scene8/Content/Filaments0/DendriteSegment'][:] # Links segments to vertices
+        
+    # Compute a 3D midpoint for each vessel segment
+    vessel_segment_midpoints = []
+    for seg in dendrite_segments:
+        v_begin = vertices[seg['IndexDendriteSegmentVertexBegin']]['PositionX'], vertices[seg['IndexDendriteSegmentVertexBegin']]['PositionY']
+        v_end = vertices[seg['IndexDendriteSegmentVertexEnd']]['PositionX'], vertices[seg['IndexDendriteSegmentVertexEnd']]['PositionY']
+        midpoint_xy = np.array([(v_begin[0] + v_end[0]) / 2.0, (v_begin[1] + v_end[1]) / 2.0])
+        vessel_segment_midpoints.append(midpoint_xy)
+        
+    vessel_segment_midpoints = np.array(vessel_segment_midpoints)
+    
+    # 3. Map vessel segments to your ribbon segments using a spatial nearest-neighbor 
+    # or by checking which convex hull / coordinate bin they fall into
+    # (For simplicity, we can find the closest Purkinje cell or map via coordinate range)
+    
+    max_coord = np.max(coordinate_1d[segment_ids != -1])
+    seg_length = max_coord / num_segments
+    
+    ribbon_vessel_volumes = {i: 0.0 for i in range(num_segments)}
+    
+    # Iterate through each vessel segment and assign it to a ribbon segment
+    # (Assuming the order in dendrite_segments matches the rows in segment-value.csv)
+    for idx, row in df_vol.iterrows():
+        if idx >= len(vessel_segment_midpoints):
+            break
+        v_xy = vessel_segment_midpoints[idx]
+        
+        # Find the closest Purkinje cell in XY to map it to the 1D ribbon coordinate
+        distances = np.linalg.norm(xy_points - v_xy, axis=1)
+        nearest_cell_idx = np.argmin(distances)
+        
+        # Get the ribbon segment ID of that nearest cell
+        ribbon_seg = segment_ids[nearest_cell_idx]
+        
+        if ribbon_seg != -1:
+            ribbon_vessel_volumes[ribbon_seg] += row['Segment Volume']
+            
+    return ribbon_vessel_volumes
