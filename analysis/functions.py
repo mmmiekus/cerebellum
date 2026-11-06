@@ -109,6 +109,18 @@ def get_nn_distances(points):
 def base_shaft_branch_points_analysis(filename, points_dataset, vertices_dataset,
                                       roi_planes, base_plane, shaft_plane,
                                       plot_xlim, plot_ylim):
+    """The function performing analysis on base-vs-shaft vessel branch points
+
+    Args:
+        filename (str)
+        points_dataset (str): The h5 location of the points dataset
+        vertices_dataset (str): The h5 location of the graph vertices (point positions)
+        roi_planes (planes-list): planes cutting the middle vessels
+        base_plane (planes-list): plane cutting base from shaft
+        shaft_plane (planes-list): plane cutting shaft from base
+        plot_xlim (int-tuple): xlim for plotting
+        plot_ylim (int-tuple): ylim for plotting
+    """
     
     all_points = get_points_from_file(filename, points_dataset, vertices_dataset)
     filtered_points = filter_by_planes(all_points, planes=roi_planes)
@@ -152,10 +164,11 @@ def base_shaft_branch_points_analysis(filename, points_dataset, vertices_dataset
     print(f"Mann-Whitney U test: statistic = {mwu_stat:.2f}, p-value = {mwu_pvalue:.4e}")
     print(f"Kolmogorov-Smirnov test: statistic = {ks_stat:.4f}, p-value = {ks_pvalue:.4e}")
     
-    plt.scatter(all_points[:,0], all_points[:,1], c='grey')
+    plt.figure()
+    plt.scatter(all_points[:,0], all_points[:,1], c='grey', s=20)
     # plt.scatter(filtered_points[:,0], filtered_points[:,1], c=filtered_points[:,2])
-    plt.scatter(shaft_points[:,0], shaft_points[:,1], c='limegreen')
-    plt.scatter(base_points[:,0], base_points[:,1], c='orange')
+    plt.scatter(shaft_points[:,0], shaft_points[:,1], c='limegreen', s=20)
+    plt.scatter(base_points[:,0], base_points[:,1], c='orange', s=20)
     plt.xlim(plot_xlim)
     plt.ylim(plot_ylim)
     
