@@ -36,31 +36,44 @@ def tree(filename):
             print_hdf5_obj(f[k])
             print('\033[94m' + "Attributes:", f[k].attrs.keys())
 
+def find_dataset_paths(file_path: str, target_name: str) -> list[str]:
+    paths = []
+    with h5py.File(file_path, 'r') as f:
+        f.visititems(lambda _, obj: paths.append(obj.name) if isinstance(obj, h5py.Dataset) and obj.name.split('/')[-1] == target_name else None)
+    return paths
 
 def filter_by_planes(points, planes, verbose=False):
     """
-    Filters points based on 2D line inequalities.
+    Filters points based on 2D or 3D line inequalities.
     
     Parameters:
-    - points: numpy array of shape (N, 3) or (N, 2) [uses X and Y]
-    - planes: list of 3 tuples in the format: [((x1, y1), (x2, y2), op), ...]
-              where op is '>' or '<'
+    - points: numpy array of shape (N, 3) or (N, 2)
+    - planes: list of tuples in format:
+        - 2 points (Z-parallel): ((x1, y1), (x2, y2), op)
+        - 3 points (3D plane):   ((x1, y1, z1), (x2, y2, z2), (x3, y3, z3), op)
+        where op is '>', '<', '>=', or '<='
     """
-    x, y = points[:, 0], points[:, 1]
-    mask = np.ones(len(points), dtype=bool)
-    
-    for (x1, y1), (x2, y2), op in planes:
-        # Cross-product form of the line equation passing through (x1,y1) and (x2,y2)
-        val = (y2 - y1) * (x - x1) - (x2 - x1) * (y - y1)
+    points = np.asarray(points)
+    if points.shape[1] == 2:
+        # Pad with zeros if 2D points are passed
+        points = np.hstack([points, np.zeros((len(points), 1))])
         
-        if op == '>':
-            mask &= (val > 0)
-        elif op == '<':
-            mask &= (val < 0)
-        elif op == '>=':
-            mask &= (val >= 0)
-        elif op == '<=':
-            mask &= (val <= 0)
+    x, y, z = points[:, 0], points[:, 1], points[:,2]
+    mask = np.ones(len(points), dtype=bool)
+    ops = {'>': np.greater, '<': np.less, '>=': np.greater_equal, '<=': np.less_equal}
+    
+    for plane in planes:
+        # Pad points to 3D and extract definition points
+        p = [np.pad(np.atleast_1d(pt), (0, max(0, 3 - len(pt)))) for pt in plane[:-1]]
+        if len(p) == 2: p.append(p[0] + [0, 0, 1])  # Treat 2-point line as Z-parallel plane
+        
+        # Normal vector via cross product
+        nx, ny, nz = np.cross(p[1] - p[0], p[2] - p[0])
+        
+        # Plane inequality evaluation
+        val = nx * (x - p[0][0]) + ny * (y - p[0][1]) + nz * (z - p[0][2])
+        mask &= ops[plane[-1]](val, 0)
+            
     if verbose:
         print("Selected", len(points[mask]), "out of", len(points), "points.")
     return points[mask]
@@ -106,9 +119,111 @@ def get_nn_distances(points):
     return nn_distances
 
 
-def base_shaft_branch_points_analysis(filename, points_dataset, vertices_dataset,
-                                      roi_planes, base_plane, shaft_plane,
-                                      plot_xlim, plot_ylim):
+def shift_plane(plane, distance=100.0):
+    """
+    Shifts a single plane by a distance in the direction of its inequality operator.
+    - plane: ((x1, y1), (x2, y2), op) or ((x1, y1, z1), (x2, y2, z2), (x3, y3, z3), op)
+    Always returns a 2D plane
+    """
+    # print(plane)
+    op, pts = plane[-1], plane[:-1]
+    # print("pts:", pts)
+    p = [np.pad(np.atleast_1d(pt), (0, max(0, 3 - len(pt)))) for pt in pts]
+    # print("p:  ", p)
+    if len(p) == 2: p.append(p[0] + [0, 0, 1])
+    # print("p:  ", p)
+    n = np.cross(p[1] - p[0], p[2] - p[0])
+    shift = (1.0 if '>' in op else -1.0) * distance * (n / np.linalg.norm(n))
+    # print(shift)
+    # print(*zip(p[:len(pts)], pts))
+    # print((*[tuple(pt+shift) for pt in p], op))
+    # print((*[tuple(pt + shift) for pt, orig in zip(p[:len(pts)], pts)], op))
+    return (*[tuple(pt+shift) for pt in p], op)
+
+
+def flip_plane(plane):
+    """
+    Flips a plane by changing its inequality operator to the opposite.
+    - plane: ((x1, y1), (x2, y2), op) or ((x1, y1, z1), (x2, y2, z2), (x3, y3, z3), op)
+    """
+    *pts, op = plane
+    return (*pts, {'>': '<=', '<': '>=', '>=': '<', '<=': '>'}[op])
+
+
+def test_point_filtering(filename, planes):
+    ppath = find_dataset_paths(filename, "Point")
+    if len(ppath) != 1:
+        raise KeyError("Multiple paths for Point in",filename, ppath)
+    vpath = find_dataset_paths(filename, "Vertices")
+    if len(vpath) != 1:
+        raise KeyError("Multiple paths for Vertices in",filename, vpath)
+    
+    ppath = ppath[0]
+    vpath = vpath[0]
+    
+    shaft_plane = [shift_plane(planes[-1], 100)]
+    base_plane = [flip_plane(shaft_plane[0])]
+    
+    all_points = get_points_from_file(filename, ppath, vpath)
+    filtered_points = filter_by_planes(all_points, planes=planes, verbose=True)
+    shaft_points = filter_by_planes(filtered_points, shaft_plane, verbose=True)
+    base_points = filter_by_planes(filtered_points, base_plane, verbose=True)
+    plt.figure()
+    plt.scatter(all_points[:,0], all_points[:,1], c='grey', s=10)
+    plt.scatter(filtered_points[:,0], filtered_points[:,1], c=filtered_points[:,2])
+    plt.scatter(shaft_points[:,0], shaft_points[:,1], c='skyblue', s=10)
+    plt.scatter(base_points[:,0], base_points[:,1], c='orange', s=10)
+    # if plot_xlim is not None:
+    #     plt.xlim(plot_xlim)
+    # if plot_ylim is not None:
+    #     plt.ylim(plot_ylim)
+    plt.show()
+    
+    # def plot_plane_edge_on(points, plane):
+    #     """
+    #     Plots a 3D scatterplot of points rotated so that the specified plane 
+    #     is perpendicular to the view (appearing edge-on as a line).
+    #     """
+    #     # 1. Prepare points (N, 3)
+    #     pts = np.asarray(points, dtype=float)
+    #     if pts.shape[1] == 2: 
+    #         pts = np.hstack([pts, np.zeros((len(pts), 1))])
+        
+    #     # 2. Extract plane normal vector using the established lifting logic
+    #     p = [np.pad(np.atleast_1d(pt), (0, max(0, 3 - len(pt)))) for pt in plane[:-1]]
+    #     if len(p) == 2: 
+    #         p.append(p[0] + [0, 0, 1])
+        
+    #     n = np.cross(p[1] - p[0], p[2] - p[0])
+    #     n = n / np.linalg.norm(n)
+        
+    #     # 3. Build rotation matrix to align normal 'n' with the X-axis [1, 0, 0]
+    #     temp = np.array([0, 0, 1.0]) if abs(n[2]) < 0.9 else np.array([0, 1.0, 0])
+    #     v2 = np.cross(n, temp)
+    #     v2 /= np.linalg.norm(v2)
+    #     v3 = np.cross(n, v2)
+    #     R = np.vstack([n, v2, v3])  # n becomes the new X-axis (depth/normal axis)
+        
+    #     # 4. Rotate points relative to a point on the plane
+    #     rotated_pts = (pts - p[0]) @ R.T + p[0]
+        
+    #     # 5. Plot 3D scatter
+    #     fig = plt.figure(figsize=(8, 6))
+    #     ax = fig.add_subplot(projection='3d')
+    #     ax.scatter(rotated_pts[:, 0], rotated_pts[:, 1], rotated_pts[:, 2], alpha=0.7)
+        
+    #     # Set view angle to look edge-on (e.g., looking down the Y or Z axis)
+    #     ax.view_init(elev=0, azim=90)
+        
+    #     ax.set_title("Plane Viewed Edge-On")
+    #     ax.set_xlabel("Normal Axis (X)")
+    #     ax.set_ylabel("Plane Axis Y")
+    #     ax.set_zlabel("Plane Axis Z")
+    #     plt.show()
+    # plot_plane_edge_on(filtered_points, base_plane[0])
+
+def base_shaft_branch_points_analysis(filename, roi_planes, base_length,
+                                      plot_xlim=None, plot_ylim=None):
     """The function performing analysis on base-vs-shaft vessel branch points
 
     Args:
@@ -122,7 +237,19 @@ def base_shaft_branch_points_analysis(filename, points_dataset, vertices_dataset
         plot_ylim (int-tuple): ylim for plotting
     """
     
-    all_points = get_points_from_file(filename, points_dataset, vertices_dataset)
+    ppath = find_dataset_paths(filename, "Point")
+    if len(ppath) != 1:
+        raise KeyError("Multiple paths for Point in",filename, ppath)
+    vpath = find_dataset_paths(filename, "Vertices")
+    if len(vpath) != 1:
+        raise KeyError("Multiple paths for Vertices in",filename, vpath)
+    ppath = ppath[0]
+    vpath = vpath[0]
+    
+    shaft_plane = [shift_plane(roi_planes[-1], base_length)]
+    base_plane = [flip_plane(shaft_plane[0])]
+
+    all_points = get_points_from_file(filename, ppath, vpath)
     filtered_points = filter_by_planes(all_points, planes=roi_planes)
     shaft_points = filter_by_planes(filtered_points, shaft_plane)
     base_points = filter_by_planes(filtered_points, base_plane)
@@ -165,12 +292,20 @@ def base_shaft_branch_points_analysis(filename, points_dataset, vertices_dataset
     print(f"Kolmogorov-Smirnov test: statistic = {ks_stat:.4f}, p-value = {ks_pvalue:.4e}")
     
     plt.figure()
-    plt.scatter(all_points[:,0], all_points[:,1], c='grey', s=20)
+    plt.scatter(all_points[:,0], all_points[:,1], c='grey', s=10)
     # plt.scatter(filtered_points[:,0], filtered_points[:,1], c=filtered_points[:,2])
-    plt.scatter(shaft_points[:,0], shaft_points[:,1], c='limegreen', s=20)
-    plt.scatter(base_points[:,0], base_points[:,1], c='orange', s=20)
-    plt.xlim(plot_xlim)
-    plt.ylim(plot_ylim)
+    plt.scatter(shaft_points[:,0], shaft_points[:,1], c='limegreen', s=10)
+    plt.scatter(base_points[:,0], base_points[:,1], c='orange', s=10)
+    plt.xlabel("X (um)")
+    plt.ylabel("Y (um)")
+    plt.title("Vessel branching points")
+    if plot_xlim is not None:
+        plt.xlim(plot_xlim)
+    if plot_ylim is not None:
+        plt.ylim(plot_ylim)
+    plt.show()
+    
+    return (base_points, shaft_points), (nn_distances_base, nn_distances_shaft)
     
 
 def unwind_ribbon_xy(filtered_pcs, k=15, num_segments=10):
