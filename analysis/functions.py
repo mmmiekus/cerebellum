@@ -5,7 +5,7 @@ import numpy as np
 from scipy.spatial import KDTree
 from sklearn.neighbors import kneighbors_graph
 from scipy.sparse.csgraph import shortest_path
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, cKDTree
 from scipy.stats import chisquare
 from scipy.stats import kruskal
 from matplotlib.path import Path
@@ -171,6 +171,46 @@ def flip_plane(plane):
     return (*pts, {'>': '<=', '<': '>=', '>=': '<', '<=': '>'}[op])
 
 
+def count_points_in_balls(reference_points=None, stat_points=None, radius=0, plot=False):
+    """
+    Counts how many points from stat_points are within a radius r 
+    of each point in reference_points.
+    
+    Parameters:
+    - reference_points: ndarray of shape (N, 3)
+    - stat_points: ndarray of shape (M, 3 or more)
+    - r: float, radius of the ball
+    
+    Returns:
+    - 1D numpy array of shape (N,) containing the counts.
+    """
+
+    if reference_points is None:
+        return f"Number of points in a ball of radius {radius}"
+
+    # Build tree using only x, y, z coordinates of stat_points
+    tree = KDTree(stat_points[:, :3])
+    
+    # Query the tree for each reference point, returning direct counts
+    counts = tree.query_ball_point(reference_points, radius, return_length=True, workers=-1) - 1
+
+    if plot and reference_points is not None:
+        neighbours = tree.query_ball_point(reference_points[0], radius, workers=-1)
+        fig, ax = plt.subplots()
+        ax.add_patch(plt.Circle(reference_points[0,:2], radius, color='green', alpha=0.3))
+        ax.scatter(stat_points[:,0], stat_points[:,1], c='grey', s=10, label="_All points")
+        ax.scatter(reference_points[:,0], reference_points[:,1], c='k', s=10, label="Other reference points")
+        ax.scatter(stat_points[neighbours][:,0], stat_points[neighbours][:,1], c='green', s=20, label="Neighbouring points")
+        ax.scatter(reference_points[0,0], reference_points[0,1], c='red', s=20, label="Sample reference point")
+        ax.set_aspect('equal')
+        handles, labels = plt.gca().get_legend_handles_labels()
+        order = [2,1,0]
+        ax.legend([handles[idx] for idx in order],[labels[idx] for idx in order])
+        ax.set_title("Vessel brainching points")
+
+    return counts
+
+
 def test_point_filtering(filename, planes):
     ppath = find_dataset_paths(filename, "Point")
     if len(ppath) != 1:
@@ -244,7 +284,7 @@ def test_point_filtering(filename, planes):
     # plot_plane_edge_on(filtered_points, base_plane[0])
 
 def base_shaft_branch_points_analysis(filename, roi_planes, base_length, stats_function,
-                                      plot_xlim=None, plot_ylim=None):
+                                      plot_xlim=None, plot_ylim=None, **kwargs):
     """The function performing analysis on base-vs-shaft vessel branch points
 
     Args:
@@ -271,8 +311,8 @@ def base_shaft_branch_points_analysis(filename, roi_planes, base_length, stats_f
     # print("Found", len(filtered_points), " matching of", len(branch_coords), "points")
 
     # 4. Compute the statistic for both groups
-    shaft_stats = stats_function(shaft_points)
-    base_stats = stats_function(base_points)
+    shaft_stats = stats_function(shaft_points, **kwargs)
+    base_stats = stats_function(base_points, **kwargs)
 
     # 5. Evaluate distribution metrics
     mean_dist_shaft = np.mean(shaft_stats)
@@ -284,10 +324,10 @@ def base_shaft_branch_points_analysis(filename, roi_planes, base_length, stats_f
 
     print(f"Total points Shaft: {len(shaft_points)}")
     print(f"Total points Base: {len(base_points)}")
-    print(f"Mean {stats_function(None)} Shaft: {mean_dist_shaft:.2f} µm")
-    print(f"Mean {stats_function(None)} Base: {mean_dist_base:.2f} µm")
-    print(f"Standard Deviation Shaft: {std_dist_shaft:.2f} µm")
-    print(f"Standard Deviation Base: {std_dist_base:.2f} µm")
+    print(f"Mean {stats_function(None, **kwargs)} Shaft: {mean_dist_shaft:.2f}")
+    print(f"Mean {stats_function(None, **kwargs)} Base: {mean_dist_base:.2f}")
+    print(f"Standard Deviation Shaft: {std_dist_shaft:.2f}")
+    print(f"Standard Deviation Base: {std_dist_base:.2f}")
     print(f"Coefficient of Variation (CV) Shaft: {cv_shaft:.2f}")
     print(f"Coefficient of Variation (CV) Base: {cv_base:.2f}")
 
@@ -307,14 +347,16 @@ def base_shaft_branch_points_analysis(filename, roi_planes, base_length, stats_f
     print(f"Mann-Whitney U test: statistic = {mwu_stat:.2f}, p-value = {mwu_pvalue:.4e}")
     print(f"Kolmogorov-Smirnov test: statistic = {ks_stat:.4f}, p-value = {ks_pvalue:.4e}")
     
-    plt.figure()
-    plt.scatter(all_points[:,0], all_points[:,1], c='grey', s=10)
+    fig, ax = plt.subplots()
+    ax.scatter(all_points[:,0], all_points[:,1], c='grey', s=10)
     # plt.scatter(filtered_points[:,0], filtered_points[:,1], c=filtered_points[:,2])
-    plt.scatter(shaft_points[:,0], shaft_points[:,1], c='limegreen', s=10)
-    plt.scatter(base_points[:,0], base_points[:,1], c='orange', s=10)
-    plt.xlabel("X (um)")
-    plt.ylabel("Y (um)")
-    plt.title("Vessel branching points")
+    ax.scatter(shaft_points[:,0], shaft_points[:,1], c='limegreen', s=10)
+    ax.scatter(base_points[:,0], base_points[:,1], c='orange', s=10)
+    ax.set_xlabel("X (um)")
+    ax.set_ylabel("Y (um)")
+    ax.set_title("Vessel branching points")
+    ax.set_aspect('equal')
+    
     if plot_xlim is not None:
         plt.xlim(plot_xlim)
     if plot_ylim is not None:
