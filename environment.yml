@@ -1,0 +1,17 @@
+name: cerebellum
+channels:
+  - conda-forge
+dependencies:
+  - matplotlib
+  - napari
+  - pip
+  - pyqt6
+  - python
+  - scikit-learn
+  - pip:
+    - fastjsonschema==2.22.3
+    - h5py==3.16.0
+    - imaris-ims-file-reader==0.1.8
+    - jupytext==1.19.6
+    - mdit-py-plugins==0.6.1
+    - nbformat==5.11.1
